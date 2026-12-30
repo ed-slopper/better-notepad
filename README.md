@@ -13,6 +13,10 @@ Notepad, rewritten to save everything by itself, never ask, and not show your no
 
 ![Search](find.png)
 
+## Get it
+
+[Download BetterNotepad.exe](https://github.com/ed-slopper/better-notepad/releases/latest/download/BetterNotepad.exe) and run it. Windows 10 or 11, nothing to install. It isn't signed, so Windows may warn you the first time: click **More info**, then **Run anyway**.
+
 ## Keys
 
 | | |
