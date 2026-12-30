@@ -76,6 +76,7 @@ static bool g_veiled = true;       // blurred until the text is clicked; only ev
 static bool g_loading = false;     // ignore change notifications we caused
 
 static wstring g_home, g_notes, g_backups;   // settings folder, new notes, safety copies
+static wstring g_notesHome;                  // where new notes go unless the user picks another folder
 
 static const wchar_t* kFont = L"Consolas";
 static const int kFontPt = 11;
@@ -523,6 +524,22 @@ static bool writeTab(Tab& t, const wstring& path, bool isNew) {
     return true;
 }
 
+// Saves the tab as a new file in the notes folder, or in the standard one if that can't be used
+// (a chosen folder can be on a drive that isn't plugged in).
+static bool writeNote(Tab& t, const wstring& base, const wstring& ext, wstring& path) {
+    for (const wstring& dir : { g_notes, g_notesHome }) {
+        SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+        DWORD a = GetFileAttributesW(dir.c_str());
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        path = freeName(dir, base, ext);
+        if (writeTab(t, path, true)) {
+            if (!samePath(dir, g_notes)) toast(L"Couldn't save to " + g_notes + L", so this note is in " + dir);
+            return true;
+        }
+    }
+    return false;
+}
+
 // Writes the tab to disk if it has changes. last: there won't be another chance, so if the file
 // can't be written, put the text in the notes folder instead.
 static bool saveTab(Tab& t, bool last = false) {
@@ -532,9 +549,8 @@ static bool saveTab(Tab& t, bool last = false) {
     if (t.path.empty()) {
         GETTEXTLENGTHEX gl{ GTL_NUMCHARS, 1200 };
         if (!SendMessageW(t.ed, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0)) { t.dirty = false; t.firstEdit = 0; return true; }
-        SHCreateDirectoryExW(nullptr, g_notes.c_str(), nullptr);
-        wstring p = freeName(g_notes, stamp(), L".txt");
-        if (!writeTab(t, p, true)) { t.lastEdit = start; toast(L"Couldn't save to " + g_notes); return false; }
+        wstring p;
+        if (!writeNote(t, stamp(), L".txt", p)) { t.lastEdit = start; toast(L"Couldn't save to " + g_notes); return false; }
         t.path = p;
         t.backedUp = true;
         logRecent(L'O', t.path, t.title);
@@ -545,9 +561,8 @@ static bool saveTab(Tab& t, bool last = false) {
         if (exists && (!t.backedUp || CompareFileTime(&now, &t.mtime))) { backup(t.path); t.backedUp = true; }
         if (!writeTab(t, t.path, false)) {
             if (!last && ++t.failures < 5) { t.lastEdit = start; return false; }
-            SHCreateDirectoryExW(nullptr, g_notes.c_str(), nullptr);
-            wstring p = freeName(g_notes, stamp() + L" " + fileName(t.path), L"");
-            if (!writeTab(t, p, true)) { t.lastEdit = start; toast(L"Couldn't save " + t.title); return false; }
+            wstring p;
+            if (!writeNote(t, stamp() + L" " + fileName(t.path), L"", p)) { t.lastEdit = start; toast(L"Couldn't save " + t.title); return false; }
             toast(L"Couldn't write to " + t.path + L", so your changes are in " + p);
             t.path = p;
             t.title = fileName(p);
@@ -570,6 +585,7 @@ static void saveSession() {
     wstring s = b;
     swprintf_s(b, L"zoom\t%d\n", g_zoom);
     s += b;
+    if (!samePath(g_notes, g_notesHome)) s += L"notes\t" + g_notes + L"\n";
     for (auto& t : g_tabs) {
         if (t->path.empty()) continue;
         if (t->ed) {
@@ -598,6 +614,8 @@ static void loadSession() {
             g_place.showCmd = n(5) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
         } else if (f[0] == L"zoom") {
             g_zoom = std::clamp(n(1), 10, 500);
+        } else if (f[0] == L"notes" && f.size() >= 2 && !f[1].empty()) {
+            g_notes = f[1];
         } else if (f[0] == L"tab" && f.size() >= 8) {
             auto t = std::make_unique<Tab>();
             t->note = n(2);
@@ -668,8 +686,6 @@ static void newTab() {
 
 static bool isBlank(const Tab& t) { return t.path.empty() && !t.dirty; }
 
-static bool isNotePath(const wstring& p) { return samePath(dirName(p), g_notes); }
-
 static void openPath(const wstring& raw) {
     wstring path = fullPath(raw);
     for (size_t i = 0; i < g_tabs.size(); i++)
@@ -677,10 +693,8 @@ static void openPath(const wstring& raw) {
     auto t = std::make_unique<Tab>();
     t->path = path;
     t->title = fileName(path);
-    if (isNotePath(path)) {     // one of ours: name it after its first line again
-        loadRecent();
-        for (auto& r : g_recent) if (samePath(r.path, path)) { t->title = r.title; t->note = r.title != fileName(path); break; }
-    }
+    loadRecent();       // a note goes by its first line; any other file is listed under its own name
+    for (auto& r : g_recent) if (samePath(r.path, path)) { t->note = r.title != fileName(r.path); if (t->note) t->title = r.title; break; }
     logRecent(L'O', path, t->title);
     // Take the place of an untouched empty tab instead of leaving it behind.
     Tab* now = cur();
@@ -1200,6 +1214,7 @@ static Hit hitTest(POINT p) {
     return {};
 }
 
+static HWND g_recEdit;             // its search box
 static HWND g_recentWnd;           // the box with recent files, while it's open
 
 static void paint(HDC target, const RECT& dirty) {
@@ -1345,6 +1360,7 @@ static void placeRecent() {
     int h = S(kRecTop + 8) + rows * S(kRecRow);
     SetWindowPos(g_recentWnd, HWND_TOP, t.left + (tw - w) / 2, t.top + (th - h) / 2, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetWindowRgn(g_recentWnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, S(14), S(14)), TRUE);
+    SetWindowPos(g_recEdit, nullptr, S(20), S(60), w - S(28 + 90), S(20), SWP_NOZORDER | SWP_NOACTIVATE);
     scrollRecent(0);
 }
 
@@ -1353,6 +1369,8 @@ static void closeRecent() {
     if (!w) return;
     g_recentWnd = nullptr;
     g_recDrag = false;
+    if (GetFocus() == g_recEdit && cur() && cur()->ed) SetFocus(cur()->ed);
+    g_recEdit = nullptr;
     DestroyWindow(w);
     invalidate();
 }
@@ -1362,8 +1380,12 @@ static void openRecent() {
     loadRecent();
     g_recFilter.clear();
     filterRecent();
-    g_recentWnd = CreateWindowExW(0, kBoxClass, L"", WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 10, 10, g_wnd, nullptr, nullptr, nullptr);
+    g_recentWnd = CreateWindowExW(0, kBoxClass, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 10, 10, g_wnd, nullptr, nullptr, nullptr);
+    g_recEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, g_recentWnd, nullptr, nullptr, nullptr);
+    SendMessageW(g_recEdit, WM_SETFONT, (WPARAM)g_ui, FALSE);
+    SendMessageW(g_recEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Open recent (type to search)");
     placeRecent();
+    SetFocus(g_recEdit);
     invalidate();
 }
 
@@ -1386,8 +1408,10 @@ static void paintRecent(HDC dc, const RECT& rc) {
     text(dc, g_glyph, L"\xE710", { nt.left + S(8), nt.top, nt.left + S(32), nt.bottom }, g_t.text, DT_CENTER);
     text(dc, g_ui, L"New tab", { nt.left + S(38), nt.top, nt.right, nt.bottom }, g_t.text);
     RECT box{ S(8), S(52), rc.right - S(8), S(88) };
-    roundFill(dc, box, g_t.edit, S(8));
-    text(dc, g_ui, g_recFilter.empty() ? L"Open recent (type to search)" : g_recFilter, { box.left + S(12), box.top, box.right - S(90), box.bottom }, g_recFilter.empty() ? g_t.dim : g_t.text);
+    roundFill(dc, box, GetFocus() == g_recEdit ? g_t.accent : g_t.line, S(8));
+    RECT in = box;
+    InflateRect(&in, -S(1), -S(1));
+    roundFill(dc, in, g_t.edit, S(7));
     text(dc, g_uiSmall, std::to_wstring(g_recShown.size()) + (g_recShown.size() == 1 ? L" file" : L" files"), { box.right - S(90), box.top, box.right - S(12), box.bottom }, g_t.dim, DT_RIGHT);
 
     int vis = recVisible(), n = (int)g_recShown.size();
@@ -1402,7 +1426,7 @@ static void paintRecent(HDC dc, const RECT& rc) {
         RECT pr{ r.left + S(12), r.top + S(22), r.right - S(8), r.bottom - S(4) };
         SelectObject(dc, g_uiSmall);
         SetTextColor(dc, g_t.dim);
-        wstring d = isNotePath(e.path) ? L"Note, " + fileName(e.path) : dirName(e.path);
+        wstring d = e.title != fileName(e.path) ? L"Note, " + e.path : dirName(e.path);
         DrawTextW(dc, d.c_str(), -1, &pr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_PATH_ELLIPSIS);
     }
     if (bar) {
@@ -1446,7 +1470,17 @@ static LRESULT CALLBACK boxProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (i > -2 && i != g_recSel) { g_recSel = i; InvalidateRect(h, nullptr, FALSE); }
         return 0;
     }
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)w, g_t.text);
+        SetBkColor((HDC)w, g_t.edit);
+        return (LRESULT)g_editBrush;
+    case WM_COMMAND:
+        if (!g_recEdit || (HWND)l != g_recEdit) return 0;
+        if (HIWORD(w) == EN_CHANGE) { g_recFilter = boxText(g_recEdit); filterRecent(); }
+        else if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) InvalidateRect(h, nullptr, FALSE);
+        return 0;
     case WM_LBUTTONDOWN:
+        if (p.y >= S(52) && p.y < S(88)) SetFocus(g_recEdit);    // the edges of the search box count too
         if (p.x > rc.right - S(22) && p.y > S(kRecTop) && n > vis) { g_recDrag = true; SetCapture(h); dragBar(); }
         return 0;
     case WM_LBUTTONUP:
@@ -1469,19 +1503,29 @@ static bool recentFilter(const MSG& m) {
         return true;
     }
     if (m.message == WM_LBUTTONDOWN || m.message == WM_RBUTTONDOWN || m.message == WM_MBUTTONDOWN || m.message == WM_LBUTTONDBLCLK) {
-        if (m.hwnd == g_recentWnd) return false;
+        if (m.hwnd == g_recentWnd || m.hwnd == g_recEdit) return false;
         closeRecent();
         // Clicking + again just closes it.
         return m.hwnd == g_wnd && hitTest({ GET_X_LPARAM(m.lParam), GET_Y_LPARAM(m.lParam) }).kind == H_NEW;
     }
     if (m.message == WM_CHAR) {
-        if (m.wParam >= 32 && m.wParam != 127) { g_recFilter += (wchar_t)m.wParam; filterRecent(); }
+        if (m.wParam != 127) SendMessageW(g_recEdit, WM_CHAR, m.wParam, m.lParam);
         return true;
     }
     if (m.message != WM_KEYDOWN) return false;
     int k = (int)m.wParam, n = (int)g_recShown.size(), vis = recVisible();
-    if (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0) {     // a shortcut: get out of its way
-        if (k != VK_CONTROL) closeRecent();
+    auto toBox = [&] {      // ordinary typing and editing
+        SetFocus(g_recEdit);
+        MSG t = m;
+        t.hwnd = g_recEdit;
+        TranslateMessage(&t);
+        DispatchMessageW(&t);
+        return true;
+    };
+    if (GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0) {
+        if (k == VK_CONTROL || k == VK_SHIFT || k == VK_LEFT || k == VK_RIGHT || k == VK_HOME || k == VK_END ||
+            k == VK_BACK || k == VK_DELETE || k == VK_INSERT || (k >= 'A' && k <= 'Z' && strchr("ACVXZ", k))) return toBox();
+        closeRecent();      // some other shortcut: get out of its way
         return false;
     }
     auto move = [&](int d) {
@@ -1496,8 +1540,7 @@ static bool recentFilter(const MSG& m) {
     else if (k == VK_NEXT) move(vis);
     else if (k == VK_PRIOR) move(-vis);
     else if (k == VK_RETURN) pickRecent(g_recSel);
-    else if (k == VK_BACK) { if (!g_recFilter.empty()) { g_recFilter.pop_back(); filterRecent(); } }
-    else TranslateMessage(&m);
+    else if (k != VK_TAB && k != VK_F3) return toBox();
     return true;
 }
 
@@ -1529,6 +1572,60 @@ static void run(int cmd) {
     case C_NEXTTAB: activate((g_active + 1) % (int)g_tabs.size()); break;
     case C_PREVTAB: activate((g_active - 1 + (int)g_tabs.size()) % (int)g_tabs.size()); break;
     }
+}
+
+// Opens the folder in Explorer with the file selected.
+static void showInFolder(const wstring& path) {
+    PIDLIST_ABSOLUTE id = nullptr;
+    HRESULT hr = SHParseDisplayName(path.c_str(), nullptr, &id, 0, nullptr);
+    if (SUCCEEDED(hr)) hr = SHOpenFolderAndSelectItems(id, 0, nullptr, 0);
+    CoTaskMemFree(id);
+    // The file may be gone; its folder is still worth showing.
+    if (FAILED(hr) && (INT_PTR)ShellExecuteW(g_wnd, L"open", dirName(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL) <= 32)
+        toast(L"Can't find " + dirName(path));
+}
+
+// A right-click menu with one thing in it. True if it was picked.
+static bool rightClickMenu(const wchar_t* label, bool enabled = true) {
+    static bool dark = false;
+    if (!dark) {                // undocumented, but the only way to get a dark system menu
+        dark = true;
+        auto setMode = (int(WINAPI*)(int))GetProcAddress(GetModuleHandleW(L"uxtheme.dll"), MAKEINTRESOURCEA(135));
+        if (setMode) setMode(2);
+    }
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, enabled ? MF_ENABLED : MF_GRAYED, 1, label);
+    POINT p;
+    GetCursorPos(&p);
+    int pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_wnd, nullptr);
+    DestroyMenu(menu);
+    return pick == 1;
+}
+
+static void tabMenu(int i) {
+    saveTab(*g_tabs[i]);        // a new note has no folder until it's saved
+    wstring path = g_tabs[i]->path;
+    if (rightClickMenu(L"Open folder containing file", !path.empty())) showInFolder(path);
+}
+
+// Where new notes are saved from now on. Notes that already exist stay where they are.
+static void changeFolder() {
+    ComPtr<IFileOpenDialog> d;
+    CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d));
+    if (!d) return;
+    FILEOPENDIALOGOPTIONS o;
+    d->GetOptions(&o);
+    d->SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT);
+    d->SetTitle(L"Save new notes in");
+    ComPtr<IShellItem> it;
+    if (SUCCEEDED(SHCreateItemFromParsingName(g_notes.c_str(), nullptr, IID_PPV_ARGS(&it)))) d->SetFolder(it.Get());
+    it.Reset();
+    if (d->Show(g_wnd) != S_OK || FAILED(d->GetResult(&it))) return;
+    wstring path = itemPath(it.Get());
+    if (path.empty()) return;
+    g_notes = path;
+    saveSession();
+    toast(L"New notes will be saved in " + path);
 }
 
 static bool hotkey(const MSG& m) {
@@ -1649,6 +1746,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK:
         if (w == HTMINBUTTON || w == HTMAXBUTTON || w == HTCLOSE) { g_press = { H_NONE, (int)w }; return 0; }
         break;
+    case WM_NCRBUTTONDOWN: if (w == HTCAPTION) return 0; break;
+    case WM_NCRBUTTONUP:        // the top bar, where there are no tabs
+        if (w != HTCAPTION) break;
+        closeRecent();
+        if (!g_veiled && rightClickMenu(L"Change default folder...")) changeFolder();
+        return 0;
     case WM_NCLBUTTONUP:
         if (w != HTMINBUTTON && w != HTMAXBUTTON && w != HTCLOSE) break;
         if (g_press.i == (int)w) {
@@ -1709,6 +1812,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MBUTTONUP: {
         Hit hit = hitTest({ GET_X_LPARAM(l), GET_Y_LPARAM(l) });
         if (!g_veiled && (hit.kind == H_TAB || hit.kind == H_TABX)) closeTab(hit.i);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        Hit hit = hitTest({ GET_X_LPARAM(l), GET_Y_LPARAM(l) });
+        if (!g_veiled && (hit.kind == H_TAB || hit.kind == H_TABX)) tabMenu(hit.i);
         return 0;
     }
     case WM_MOUSEWHEEL: {
@@ -1775,7 +1883,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     case WM_SETFOCUS:
-        if (!g_veiled && cur() && cur()->ed) SetFocus(cur()->ed);
+        if (g_recEdit) SetFocus(g_recEdit);
+        else if (!g_veiled && cur() && cur()->ed) SetFocus(cur()->ed);
         return 0;
     case WM_DROPFILES: {
         HDROP d = (HDROP)w;
@@ -1865,6 +1974,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_notes = home + L"\\Notes";
         g_backups = home + L"\\Backups";
     }
+    g_notesHome = g_notes;
 
     // One window per home folder. A second start passes its files to the first and leaves.
     size_t id = std::hash<wstring>()(lowerKey(g_home));

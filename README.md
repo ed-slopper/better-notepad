@@ -4,7 +4,7 @@ Notepad, rewritten to save everything by itself, never ask, and not show your no
 
 ![Blurred until you click](blurred.png)
 
-- **Saves everything**: every tab is saved about half a second after you stop typing, even if you never picked a place for it. New notes go in `Documents\Better Notepad`.
+- **Saves everything**: every tab is saved about half a second after you stop typing, even if you never picked a place for it. New notes go in `Documents\Better Notepad`, or any folder you choose.
 - **Closing just closes**: no "do you want to save?". It already did.
 - **Starts blurred**: the text and tab names are hidden when you open it, until you click the text. What's behind the blur is made-up text, not yours. Minimizing or switching windows doesn't blur it again.
 - **Open recent, all of it**: click **+** for a box with every file you've opened in it, newest first. Type to search it. It stays open wherever your mouse goes.
@@ -25,6 +25,8 @@ Notepad, rewritten to save everything by itself, never ask, and not show your no
 | `Ctrl+N`, `Ctrl+W`, `Ctrl+Tab` | New tab, close tab, next tab |
 | `Ctrl+O`, or drop a file on the window | Open a file |
 | `Ctrl+S` | Pick where a file is saved |
+| Right-click a tab | Open the folder the file is in |
+| Right-click the empty part of the top bar | Change the folder new notes are saved in |
 | `Ctrl`+scroll, `Ctrl+0` | Zoom |
 
 ## Build

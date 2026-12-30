@@ -85,6 +85,16 @@ class App:
         st = (ctypes.c_ubyte * 256)(); st[0x11] = 0x80; st[0x10] = 0x80 if shift else 0
         u.SetKeyboardState(st); u.PostMessageW(h or s.ed, 0x100, vk, 0); time.sleep(.12); u.SendMessageW(s.w, 0, 0, 0)
         u.SetKeyboardState((ctypes.c_ubyte * 256)()); u.AttachThreadInput(me, it, False)
+    def rclick(s, x, y): u.PostMessageW(s.w, 0x204, 2, y << 16 | x); u.PostMessageW(s.w, 0x205, 0, y << 16 | x); time.sleep(.3)
+    @property
+    def menu(s):         # an open right-click menu: its handle and whether the first item is enabled
+        h = None
+        while True:
+            h = u.FindWindowExW(None, h, '#32768', None)
+            if not h: return None
+            pid = W.DWORD(); u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            if pid.value == s.p.pid and u.IsWindowVisible(h):
+                m = u.SendMessageW(h, 0x1E1, 0, 0); return m, not u.GetMenuState(ctypes.c_void_p(m), 0, 0x400) & 3
     def sel(s): r = u.SendMessageW(s.ed, 0xB0, 0, 0); return r & 0xFFFF, r >> 16 & 0xFFFF
     def title(s): return text_of(s.w)
     def plus(s):       # the + button is right after the last tab
@@ -125,7 +135,7 @@ try:
         app.shot('1-blurred')
         app.cmd(FIND); app.cmd(NEW); app.plus()
         check('nothing works while blurred', not app.ed and not app.box)
-        app.click(app.S(80), app.S(20))
+        app.click(app.S(80), app.S(20)); app.rclick(app.S(80), app.S(20)); check('no tab menu while blurred', not app.menu)
         check('clicking a tab does not unblur', not app.ed)
         app.unveil()
         u.ShowWindow(app.w, 7); time.sleep(.3); u.ShowWindow(app.w, 4); time.sleep(.3)
@@ -164,7 +174,15 @@ try:
         app.click(app.S(100), app.S(96 + 22), app.box)
         check('newest first: top row is the last opened', app.title().startswith('file 29'), app.title())
         check('picking closes the box', not app.box); app.tabs = 3
-        app.plus(); app.type('file 07'); app.key(0x0D)
+        app.plus(); q = u.FindWindowExW(app.box, None, 'Edit', None)
+        def focused():
+            i = (ctypes.c_uint32 * 18)(72); u.GetGUIThreadInfo(u.GetWindowThreadProcessId(app.w, None), i); return i[4] | i[5] << 32   # hwndFocus
+        check('the search box has the cursor', focused() == q, (focused(), q))
+        app.type('file 0', q); app.shot('7-recent-typing')
+        app.ctrl(ord('A'), q); r = u.SendMessageW(q, 0xB0, 0, 0)
+        check('Ctrl+A selects in it', app.box and (r & 0xFFFF, r >> 16) == (0, 6), r); app.shot('8-recent-selected')
+        app.type('file 07', q); check('typing replaces the selection', text_of(q) == 'file 07', text_of(q))
+        app.key(0x0D, q)
         check('typing filters, Enter opens', app.title().startswith('file 07'), app.title()); app.tabs = 4
         app.plus(); app.key(0x1B); check('Esc closes the box', not app.box)
         app.plus(); app.click(5, 5, app.ed); check('clicking outside closes the box', not app.box)
@@ -190,6 +208,16 @@ try:
         app.key(0x1B, e); check('Esc closes find', not app.child('Edit'))
         for _ in range(3): app.cmd(CLOSE)
 
+        # --- right-clicking a tab
+        x, y = app.S(80), app.S(22)
+        app.rclick(x, y); check('right-clicking a tab offers its folder', app.menu and app.menu[1], app.menu)
+        u.PostMessageW(app.w, 0x100, 0x1B, 0); time.sleep(.2); check('Esc closes that menu', not app.menu)
+        app.rclick(*[v // 2 for v in app.size()]); check('only on tabs', not app.menu)
+
+        bar = lambda: (u.PostMessageW(app.w, 0xA4, 2, 0), u.PostMessageW(app.w, 0xA5, 2, 0), time.sleep(.3))
+        bar(); check('right-clicking the empty top bar has a menu too', app.menu and app.menu[1])
+        u.PostMessageW(app.w, 0x100, 0x1B, 0); time.sleep(.2); check('Esc closes it', not app.menu)
+
         # --- shortcuts
         app.ctrl(ord('N')); check('Ctrl+N', app.title().startswith('Untitled'))
         app.type('one two one'); app.ctrl(ord('F')); e = app.child('Edit'); check('Ctrl+F', e)
@@ -207,6 +235,19 @@ try:
         app.shot('6-blurred-again'); app.unveil(); check('same tab comes back', app.title() == t, (t, app.title()))
 
     if part == 'files':
+        # --- another folder for new notes
+        other = root / 'my \u00e9 notes'; other.mkdir(); sess = home / 'session.txt'
+        sess.write_text(f'notes\t{other}\n', encoding='utf-8', newline='\n')
+        app = App(home); app.unveil(); app.type('over here')
+        f = wait(lambda: list(other.glob('*.txt')), what='note in chosen folder')[0]
+        check('new notes go to the chosen folder', not notes.exists())
+        app.close(); check('the choice is remembered', str(other) in sess.read_text(encoding='utf-8'))
+        sess.write_text(f'notes\t{root / "gone" / "x"}\n', encoding='utf-8', newline='\n'); (root / 'gone').write_text('a file, so no folder can be made here')
+        app = App(home, f); app.unveil(); check('older notes keep their name', app.title().startswith('over here'), app.title())
+        app.cmd(NEW); app.type('still safe')
+        wait(lambda: notes.exists() and any(q.read_bytes() == b'still safe' for q in notes.iterdir()), what='fallback')
+        check('if that folder is gone, notes use the standard one', True)
+        app.close(); sess.unlink()
         # --- files keep their format
         app = App(home); app.unveil(); app.type('a note')
         cases = {'lf.txt': 'a\nb\n'.encode(), 'crlf.txt': b'a\r\nb\r\n', 'bom.txt': b'\xef\xbb\xbfhi\r\n',
